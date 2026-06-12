@@ -73,7 +73,8 @@ html,body { width:100%; height:100%; overflow:hidden; background:#000; font-fami
 #joystick { position:absolute; left:24px; bottom:40px; width:130px; height:130px; border-radius:50%; background:rgba(255,255,255,.12); border:2px solid rgba(255,255,255,.35); pointer-events:auto; touch-action:none; }
 #joy-knob { position:absolute; left:50%; top:50%; width:56px; height:56px; margin:-28px 0 0 -28px; border-radius:50%; background:rgba(255,255,255,.4); border:2px solid rgba(255,255,255,.6); }
 #m-jump{right:24px;bottom:120px;width:64px;height:64px;border-radius:50%;font-size:14px}
-#m-shift{right:24px;bottom:48px;width:64px;height:64px;border-radius:50%;background:rgba(80,80,255,.28);font-size:13px}
+#m-shift{right:100px;bottom:48px;width:64px;height:64px;border-radius:50%;background:rgba(80,80,255,.28);font-size:13px}
+#m-sprint{right:24px;bottom:48px;width:64px;height:64px;border-radius:50%;background:rgba(255,160,20,.32);font-size:12px;color:#ffcc44;}
 </style>
 </head>
 <body>
@@ -138,7 +139,7 @@ html,body { width:100%; height:100%; overflow:hidden; background:#000; font-fami
     <h3>Health</h3>
     <ul><li>10 hearts (20 HP) + hunger bar</li><li>Eat steak to refill hunger; full hunger regens health</li></ul>
     <h3>Kits</h3>
-    <ul><li><b>Fighter:</b> sword 7 dmg, axe 9 dmg (disables shields 5s)</li><li><b>Demolitionist:</b> flame bow + infinite TNT carts</li></ul>
+    <ul><li><b>Fighter:</b> sword 4 dmg (8 crit), axe 6 dmg (7 crit, very slow, disables shields 5s)</li><li><b>Demolitionist:</b> flame bow up to 4 dmg + TNT carts (max 10 explosion damage)</li></ul>
     <button class="close-btn" id="help-close">✕ Close</button>
   </div>
   <div id="death">
@@ -158,6 +159,7 @@ html,body { width:100%; height:100%; overflow:hidden; background:#000; font-fami
   <div id="joystick"><div id="joy-knob"></div></div>
   <div class="mbtn" id="m-jump">JUMP</div>
   <div class="mbtn" id="m-shift">SHIFT</div>
+  <div class="mbtn" id="m-sprint">SPRINT</div>
 </div>
 
 <!-- Ably realtime SDK -->
@@ -290,6 +292,14 @@ function onAblyMessage(msg) {
     handleRemoteArrow(d);
   } else if (msg.name === 'botkill') {
     handleBotKill(d);
+  } else if (msg.name === 'botrespawn') {
+    var bi=d.idx; if(bi>=0&&bi<dummies.length){ var bot=dummies[bi]; bot.dead=false;bot.hp=bot.max;bot.x=WX/2+bot.hx;bot.z=WZ/2+bot.hz;bot.y=11;bot.kx=bot.ky=bot.kz=0;bot.grp.visible=true; }
+  } else if (msg.name === 'blockbreak') {
+    if(get(d.x,d.y,d.z)!==0){ set(d.x,d.y,d.z,0); markDirty(); }
+  } else if (msg.name === 'blockplace') {
+    if(get(d.x,d.y,d.z)===0){ set(d.x,d.y,d.z,d.b||3); markDirty(); }
+  } else if (msg.name === 'tnt') {
+    handleRemoteTNT(d);
   } else if (msg.name === 'die') {
     mpDebug((d.name||'?') + ' died');
     if (d.killerId === myId) { msg2('\u2620 You killed ' + (d.name||'someone') + '!'); }
@@ -442,7 +452,39 @@ function handleRemoteArrow(d) {
   var m = new THREE.Mesh(new THREE.BoxGeometry(0.12,0.12,0.7), new THREE.MeshBasicMaterial({color:0xff6622}));
   m.position.set(d.ox,d.oy,d.oz); scene.add(m);
   var ch=d.charge||1, sp=10+ch*22;
-  arrows.push({mesh:m,vx:d.vx,vy:d.vy,vz:d.vz,life:5,fire:false,charge:ch,dx:d.vx/sp,dz:d.vz/sp,remote:true});
+  // remote:false so this arrow CAN hit the local player (that's the point!)
+  arrows.push({mesh:m,vx:d.vx,vy:d.vy,vz:d.vz,life:5,fire:true,charge:ch,dx:d.vx/sp,dz:d.vz/sp,remote:true,ownerId:d.id});
+}
+
+function handleRemoteTNT(d) {
+  if(d.type==='place'){
+    // spawn the TNT mesh so this client can see and ignite it
+    var tx=d.x, ty=d.y-0.5, tz=d.z;
+    var mgrp=new THREE.Group();
+    var cube=new THREE.Mesh(new THREE.BoxGeometry(0.8,0.8,0.8),new THREE.MeshBasicMaterial({color:0xcc2200})); cube.position.y=0.55; mgrp.add(cube);
+    var cart=new THREE.Mesh(new THREE.BoxGeometry(0.9,0.3,0.9),new THREE.MeshBasicMaterial({color:0x888888})); cart.position.y=0.15; mgrp.add(cart);
+    mgrp.position.set(tx,ty,tz); scene.add(mgrp);
+    // mark with remote flag so local arrows can still ignite it
+    tnts.push({mesh:mgrp,x:d.x,y:d.y,z:d.z,lit:false,timer:0,remote:true});
+  } else if(d.type==='explode'){
+    // find matching TNT and explode it, or just run explosion logic at that position
+    var found=false;
+    for(var i=tnts.length-1;i>=0;i--){
+      var t=tnts[i];
+      if(Math.abs(t.x-d.x)<1&&Math.abs(t.y-d.y)<1&&Math.abs(t.z-d.z)<1){
+        scene.remove(t.mesh); tnts.splice(i,1); found=true; break;
+      }
+    }
+    // run explosion damage + crater on this client
+    explodeAt(d.x,d.y,d.z,false); // false = don't re-publish
+  } else if(d.type==='ignite'){
+    for(var j=0;j<tnts.length;j++){
+      if(Math.abs(tnts[j].x-d.x)<1&&Math.abs(tnts[j].y-d.y)<1&&Math.abs(tnts[j].z-d.z)<1){
+        if(!tnts[j].lit){ tnts[j].lit=true; tnts[j].timer=0.4; msg('💥 TNT ignited!'); }
+        break;
+      }
+    }
+  }
 }
 
 function updateRemotePlayers(dt) {
@@ -596,65 +638,82 @@ document.addEventListener('keydown',function(e){ if(!running)return; keys[e.code
   if(pauseMenuOpen) return; // block all game keys while pause menu open
   if(e.code==='KeyK')toggleKit(); if(e.code==='KeyH')toggleHelp(); if(e.code==='KeyE')eatSteak();
   if(e.code.indexOf('Digit')===0){ var n=parseInt(e.code.slice(5))-1; if(n>=0&&n<5){player.slot=n;updateHotbar();} }
-  if(['Space','KeyW','KeyA','KeyS','KeyD','ShiftLeft'].indexOf(e.code)>=0)e.preventDefault(); });
+  if(['Space','KeyW','KeyA','KeyS','KeyD','ShiftLeft','ControlLeft','ControlRight'].indexOf(e.code)>=0)e.preventDefault(); });
 document.addEventListener('keyup',function(e){ keys[e.code]=false; });
 window.addEventListener('blur', clearKeys);
 document.addEventListener('visibilitychange',function(){ if(document.hidden)clearKeys(); });
 var locked = false;
 var pauseMenuOpen = false;
-var suppressNextLockChange = false; // set true before intentional exitPointerLock calls
+var suppressNextLockChange = false;
+var dragLook = false, dragX = 0, dragY = 0;
+var useDragFallback = false; // true only if pointer lock is genuinely broken
 
 function lockMouse(){
-  try{ if(!locked && glCanvas.requestPointerLock) glCanvas.requestPointerLock(); }catch(e){}
+  if(locked) return;
+  try{ glCanvas.requestPointerLock(); }catch(e){ useDragFallback=true; }
 }
-function applyLook(dx,dy){ var s=0.0025; player.yaw-=dx*s; player.pitch-=dy*s; var lim=Math.PI/2-0.05; if(player.pitch>lim)player.pitch=lim; if(player.pitch<-lim)player.pitch=-lim; }
+function applyLook(dx,dy){
+  var s=0.0025; player.yaw-=dx*s; player.pitch-=dy*s;
+  var lim=Math.PI/2-0.05; if(player.pitch>lim)player.pitch=lim; if(player.pitch<-lim)player.pitch=-lim;
+}
 
-// drag-look: only active when pointer lock is genuinely unavailable (e.g. iframe)
-var dragLook=false, dragX=0, dragY=0;
-var lockSupported = !!(glCanvas.requestPointerLock);
+document.addEventListener('pointerlockchange',function(){
+  locked = (document.pointerLockElement===glCanvas);
+  if(locked){
+    useDragFallback=false; dragLook=false;
+    // lock succeeded — hide pause menu if it was showing
+    if(pauseMenuOpen){ pauseMenuOpen=false; document.getElementById('pauseMenu').style.display='none'; }
+  } else {
+    // lock released
+    if(suppressNextLockChange){ suppressNextLockChange=false; return; }
+    if(running && !panelOpen()) openPauseMenu();
+  }
+});
 
-document.addEventListener('mousemove',function(e){ if(!running||panelOpen()||pauseMenuOpen||player.dead)return;
+document.addEventListener('pointerlockerror',function(){
+  // Lock failed (permissions policy, iframe, etc.) — fall back to drag-look
+  useDragFallback=true;
+  mpDebug('Pointer lock unavailable, using drag-look');
+});
+
+document.addEventListener('mousemove',function(e){
+  if(!running||panelOpen()||player.dead) return;
   if(locked){ applyLook(e.movementX||0, e.movementY||0); }
-  else if(dragLook){ applyLook((e.clientX-dragX)*1.2,(e.clientY-dragY)*1.2); dragX=e.clientX; dragY=e.clientY; } });
+  else if(dragLook){ applyLook((e.clientX-dragX)*1.2,(e.clientY-dragY)*1.2); dragX=e.clientX; dragY=e.clientY; }
+});
 
-document.addEventListener('mousedown',function(e){
-  if(!running||player.dead)return;
-  // if pause menu is open, let its own buttons handle clicks
+// Single unified click handler on the canvas — this IS the user gesture
+glCanvas.addEventListener('mousedown',function(e){
+  if(!running||player.dead) return;
   if(pauseMenuOpen) return;
   if(panelOpen()) return;
   if(!locked){
     lockMouse();
-    if(!lockSupported){ dragLook=true; dragX=e.clientX; dragY=e.clientY; }
+    if(useDragFallback){ dragLook=true; dragX=e.clientX; dragY=e.clientY; }
+    return; // consume this click just to acquire lock, don't fire action
   }
   var it=curItem();
   if(e.button===0){
     if(it==='bow'){ player.bowCharging=true; player.bowCharge=0; }
     else { player.mining=true; attack(); }
   }
-  if(e.button===2){ if(it==='bow'){ } else { player.using=true; use(); } }
+  if(e.button===2){ player.using=true; use(); }
+  e.preventDefault();
 });
+
 document.addEventListener('mouseup',function(e){
   if(e.button===0){ player.mining=false; if(player.bowCharging){fireBow();player.bowCharging=false;} }
   if(e.button===2){ player.using=false; }
-  if(!lockSupported) dragLook=false;
+  if(useDragFallback) dragLook=false;
 });
+
 document.addEventListener('contextmenu',function(e){e.preventDefault();});
 
-// Pointer lock change: when browser releases lock (ESC press triggers this first)
-document.addEventListener('pointerlockchange',function(){
-  locked=(document.pointerLockElement===glCanvas);
-  if(!locked && running && !panelOpen()){
-    if(suppressNextLockChange){ suppressNextLockChange=false; return; }
-    // Browser released the lock — show pause menu
-    openPauseMenu();
-  }
-});
-
-// ESC key: open/close pause menu (browser also releases pointer lock, handled above)
+// ESC: browser releases pointer lock first (fires pointerlockchange), then we get the keydown
 document.addEventListener('keydown',function(e){
   if(e.code==='Escape' && running){
     if(pauseMenuOpen){ closePauseMenu(); }
-    // else: browser will fire pointerlockchange which calls openPauseMenu
+    // if locked, browser will release lock → pointerlockchange → openPauseMenu
   }
 },{capture:true});
 
@@ -731,8 +790,8 @@ function eatUpdate(dt){
     if(player.eatProg>=1.2){ player.eatProg=0; eatSteak(); }
   } else { player.eatProg=0; }
 }
-var DMG = {sword:7, axe:9};
-var SWING = {sword:0.4, axe:0.55, bow:0.25, def:0.4};
+var DMG = {sword:4, axe:6};
+var SWING = {sword:0.4, axe:1.1, bow:0.25, def:0.4}; // axe very slow
 
 // ─── Entities ─────────────────────────────────────────────────────────────────
 var arrows=[], tnts=[], dummies=[];
@@ -817,16 +876,20 @@ function mineUpdate(dt){
       m.position.set(hit.x+0.5,hit.y+0.5,hit.z+0.5); scene.add(m);
       particles.push({mesh:m,vx:(Math.random()-0.5)*4,vy:Math.random()*3+1,vz:(Math.random()-0.5)*4,life:0.6}); }
     set(hit.x,hit.y,hit.z,0); markDirty();
+    safePublish('blockbreak',{x:hit.x,y:hit.y,z:hit.z});
     player.mineProg=0; player.mineKey=''; crackMesh.visible=false; } }
 
-function attack(){ if(panelOpen()||player.dead)return; var it=curItem(); if(!it)return; if(player.swing>0)return; player.swing=SWING[it]||SWING.def;
+function attack(){ if(panelOpen()||player.dead)return; var it=curItem(); if(!it)return; if(player.swing>0)return;
+  // can't attack while shield is raised
+  if(player.shield && player.shieldDis<=0){ msg('Lower your shield to attack!'); return; }
+  player.swing=SWING[it]||SWING.def;
   var fwd=lookVec();
   var isCrit = (!player.onGround && player.vy < -0.5);
   // hit AI dummies
   for(var i=0;i<dummies.length;i++){ var d=dummies[i]; if(d.dead)continue;
     var dx=d.x-player.x,dz=d.z-player.z,dy=(d.y+1)-(player.y+EYE),dist=Math.sqrt(dx*dx+dy*dy+dz*dz);
     if(dist<3.4){ var nd=Math.sqrt(dx*dx+dz*dz)||1; if((dx/nd)*fwd.x+(dz/nd)*fwd.z>0.45){
-      var dmg=DMG[it]||3; if(isCrit)dmg=Math.round(dmg*1.5);
+      var dmg=DMG[it]||3; if(isCrit) dmg=(it==='axe'?7:Math.round(dmg*2));
       if(it==='axe')d.shieldDis=5;
       d.hp-=dmg;
       var kb=(it==='axe'?7:5.5)*(isCrit?1.4:1);
@@ -844,7 +907,7 @@ function attack(){ if(panelOpen()||player.dead)return; var it=curItem(); if(!it)
     var rdist=Math.sqrt(rdx*rdx+rdy*rdy+rdz*rdz);
     if(rdist<3.4){ var rnd=Math.sqrt(rdx*rdx+rdz*rdz)||1;
       if((rdx/rnd)*fwd.x+(rdz/rnd)*fwd.z>0.45){
-        var rdmg=DMG[it]||3; if(isCrit)rdmg=Math.round(rdmg*1.5);
+        var rdmg=DMG[it]||3; if(isCrit) rdmg=(it==='axe'?7:Math.round(rdmg*2));
         spawnHitFX(rp.x,rp.y+1.1,rp.z,isCrit);
         damageNumber(rp.x,rp.y+2.0,rp.z,rdmg,isCrit);
         if(isCrit){ msg('💥 CRITICAL HIT on '+rp.name+'!'); } else { msg('Hit '+rp.name+' for '+rdmg); }
@@ -855,7 +918,7 @@ function attack(){ if(panelOpen()||player.dead)return; var it=curItem(); if(!it)
   });
   // broadcast attack to remote players
   var dmgToSend = DMG[it]||3;
-  if(isCrit) dmgToSend = Math.round(dmgToSend*1.5);
+  if(isCrit) dmgToSend = (it==='axe' ? 7 : Math.round(dmgToSend*2));
   publishAttack(dmgToSend, isCrit, fwd.x, fwd.z);
 }
 
@@ -883,7 +946,7 @@ function use(){ if(panelOpen()||player.dead)return; var it=curItem(); if(!it)ret
   var hit=rayBlock(5); if(hit){ var px2=hit.x+hit.nx,py2=hit.y+hit.ny,pz2=hit.z+hit.nz;
     var cxz=px2-WX/2, czz=pz2-WZ/2;
     if(Math.abs(cxz)<SAFE&&Math.abs(czz)<SAFE){ msg('🟢 Cannot build in the safe zone!'); return; }
-    if(get(px2,py2,pz2)===0){set(px2,py2,pz2,3);markDirty();} } }
+    if(get(px2,py2,pz2)===0){set(px2,py2,pz2,3);markDirty();safePublish('blockplace',{x:px2,y:py2,z:pz2,b:3});} } }
 
 function fireBow(){ var charge=Math.min(player.bowCharge,1),sp=10+charge*22,fwd=lookVec();
   var ox=player.x, oy=player.y+EYE, oz=player.z;
@@ -1045,10 +1108,12 @@ function drawDamageNumbers(dt){ for(var i=dmgNums.length-1;i>=0;i--){ var n=dmgN
   octx.restore(); } }
 
 // ─── Physics update ───────────────────────────────────────────────────────────
-var GRAV=22, JUMP=8, SPEED=4.4, CROUCH=2.2;
+var GRAV=22, JUMP=8, SPEED=4.4, CROUCH=2.2, SPRINT=6.8;
 var hungerAcc=0, regenAcc=0, goldAcc=0, safeHeal=0;
 function update(dt){ if(player.dead)return;
-  var crouch=!!keys['ShiftLeft']; player.shield=crouch&&player.kit==='fighter'&&player.shieldDis<=0; var spd=crouch?CROUCH:SPEED;
+  var crouch=!!keys['ShiftLeft']; player.shield=crouch&&player.kit==='fighter'&&player.shieldDis<=0;
+  var sprinting=!!(keys['ControlLeft']||keys['ControlRight']||keys['MSprint'])&&!crouch;
+  var spd=crouch?CROUCH:(sprinting?SPRINT:SPEED);
   var mx=0,mz=0;
   if(keys['KeyW']){mx+=Math.sin(player.yaw);mz+=Math.cos(player.yaw);}
   if(keys['KeyS']){mx-=Math.sin(player.yaw);mz-=Math.cos(player.yaw);}
@@ -1082,8 +1147,19 @@ function updateArrows(dt){ for(var i=arrows.length-1;i>=0;i--){ var a=arrows[i];
   var ax2=a.mesh.position.x,ay=a.mesh.position.y,az=a.mesh.position.z,rm=false;
   if(a.life<=0||get(Math.floor(ax2),Math.floor(ay),Math.floor(az))!==0)rm=true;
   if(!rm)for(var j=0;j<tnts.length;j++){var t=tnts[j]; if(Math.abs(ax2-t.x)<0.7&&Math.abs(ay-t.y)<0.8&&Math.abs(az-t.z)<0.7){ if(!t.lit&&a.fire){t.lit=true;t.timer=0.4;msg('💥 TNT ignited!');} rm=true; break; }}
+  // remote arrow hits local player
+  if(!rm && a.remote){
+    var pdx=ax2-player.x, pdy=ay-(player.y+EYE*0.6), pdz=az-player.z;
+    if(Math.sqrt(pdx*pdx+pdy*pdy+pdz*pdz)<0.8){
+      var ch2=a.charge||1; var admg2=Math.max(1,Math.round(4*ch2));
+      spawnHitFX(player.x,player.y+1.1,player.z,false);
+      damageNumber(player.x,player.y+2.0,player.z,admg2,false);
+      damage(admg2,a.ownerId,'Bow'); rm=true;
+    }
+  }
+  // local arrow hits AI dummies
   if(!rm && !a.remote) for(var k=0;k<dummies.length;k++){var d=dummies[k];if(d.dead)continue; if(Math.abs(ax2-d.x)<0.7&&Math.abs(ay-(d.y+1))<1.1&&Math.abs(az-d.z)<0.7){
-    var ch=(a.charge!==undefined?a.charge:1); var admg=Math.max(2,Math.round(DMG.sword*ch));
+    var ch=(a.charge!==undefined?a.charge:1); var admg=Math.max(1,Math.round(4*ch));
     d.hp-=admg; d.flash=0.18;
     var kb=5.5*0.5*ch; d.kx=(a.dx||0)*kb; d.kz=(a.dz||0)*kb; d.ky=2.5*ch;
     spawnHitFX(d.x,d.y+1.1,d.z,false); damageNumber(d.x,d.y+2.0,d.z,admg,false);
@@ -1094,18 +1170,23 @@ function updateTNT(dt){ for(var i=tnts.length-1;i>=0;i--){ var t=tnts[i];
   if(t.lit){ t.timer-=dt; var s=1+Math.sin(Date.now()/40)*0.15; t.mesh.scale.set(s,s,s);
     t.mesh.children[0].material.color.setHex(Math.floor(Date.now()/100)%2?0xff5500:0xffffff);
     if(t.timer<=0){explode(t);scene.remove(t.mesh);tnts.splice(i,1);} } } }
-function explode(t){ msg('💥 BOOM!');
-  var dx=t.x-player.x, dz=t.z-player.z;
+function explode(t){ explodeAt(t.x,t.y,t.z,true); }
+function explodeAt(ex,ey,ez,doPublish){ msg('💥 BOOM!');
+  var dx=ex-player.x, dz=ez-player.z;
   var horiz=Math.sqrt(dx*dx+dz*dz);
-  var tntBlockY=Math.floor(t.y-0.5);
+  var tntBlockY=Math.floor(ey-0.5);
   var feetY=Math.floor(player.y);
   if(horiz<6){ var falloff=Math.max(0,1-horiz/6);
-    var dmg; if(feetY<tntBlockY){ dmg=Math.round(3*falloff); } else { dmg=Math.round(24*falloff); }
+    var dmg; if(feetY<tntBlockY){ dmg=Math.round(2*falloff); } else { dmg=Math.round(10*falloff); }
     if(dmg>0) damage(dmg, null, 'TNT'); }
-  for(var i=0;i<dummies.length;i++){var d=dummies[i];if(d.dead)continue; var dd=Math.sqrt((t.x-d.x)*(t.x-d.x)+(t.z-d.z)*(t.z-d.z)+(t.y-d.y)*(t.y-d.y)); if(dd<6){ var dfeet=Math.floor(d.y); var ddmg=(dfeet<tntBlockY)?Math.round(3*(1-dd/6)):Math.round(24*(1-dd/6)); d.hp-=ddmg; if(d.hp<=0)killDummy(d);}}
-  var bx=Math.floor(t.x),by=Math.floor(t.y),bz=Math.floor(t.z);
-  for(var x=-2;x<=2;x++)for(var y=-2;y<=2;y++)for(var z=-2;z<=2;z++){ var bb=get(bx+x,by+y,bz+z); if(bb!==4&&bb!==5&&bb!==0&&Math.random()<0.7)set(bx+x,by+y,bz+z,0); }
-  markDirty(); publishTNTExplode(t.x, t.y, t.z);
+  for(var i=0;i<dummies.length;i++){var d=dummies[i];if(d.dead)continue; var dd=Math.sqrt((ex-d.x)*(ex-d.x)+(ez-d.z)*(ez-d.z)+(ey-d.y)*(ey-d.y)); if(dd<6){ var dfeet=Math.floor(d.y); var ddmg=(dfeet<tntBlockY)?Math.round(2*(1-dd/6)):Math.round(10*(1-dd/6)); d.hp-=ddmg; if(d.hp<=0)killDummy(d);}}
+  var bx=Math.floor(ex),by=Math.floor(ey),bz=Math.floor(ez);
+  // use seeded random so crater is IDENTICAL on all clients
+  var seed=bx*73856093^by*19349663^bz*83492791;
+  function seededRand(){ seed=(seed^(seed<<13))>>>0;seed=(seed^(seed>>>17))>>>0;seed=(seed^(seed<<5))>>>0; return (seed>>>0)/4294967296; }
+  for(var cx=-2;cx<=2;cx++)for(var cy=-2;cy<=2;cy++)for(var cz=-2;cz<=2;cz++){ var bb=get(bx+cx,by+cy,bz+cz); if(bb!==4&&bb!==5&&bb!==0&&seededRand()<0.7)set(bx+cx,by+cy,bz+cz,0); }
+  markDirty();
+  if(doPublish) publishTNTExplode(ex,ey,ez);
   var f=document.getElementById('flash'); f.style.background='rgba(255,170,0,0.45)'; setTimeout(function(){f.style.background='rgba(200,0,0,0)';},250); }
 
 function dSolid(fx,fy,fz){ var r=0.3;
@@ -1115,7 +1196,7 @@ function dSolid(fx,fy,fz){ var r=0.3;
   }
   return false; }
 function updateDummies(dt){ for(var i=0;i<dummies.length;i++){ var d=dummies[i];
-  if(d.dead){ d.resp-=dt; if(d.resp<=0){d.dead=false;d.hp=d.max;d.x=WX/2+d.hx;d.z=WZ/2+d.hz;d.y=11;d.kx=d.ky=d.kz=0;d.grp.visible=true;} continue; }
+  if(d.dead){ d.resp-=dt; if(d.resp<=0){d.dead=false;d.hp=d.max;d.x=WX/2+d.hx;d.z=WZ/2+d.hz;d.y=11;d.kx=d.ky=d.kz=0;d.grp.visible=true; safePublish('botrespawn',{idx:dummies.indexOf(d)});} continue; }
   if(d.kx||d.kz||d.ky){ d.x+=d.kx*dt; d.z+=d.kz*dt; d.y+=d.ky*dt; d.ky-=22*dt; d.kx*=0.86; d.kz*=0.86;
     if(Math.abs(d.kx)<0.05)d.kx=0; if(Math.abs(d.kz)<0.05)d.kz=0; }
   var fy=Math.floor(d.y-0.1); if(get(Math.floor(d.x),fy,Math.floor(d.z))===0){ if(d.ky<=0)d.y-=6*dt; } else if(d.ky<=0){ d.y=fy+1; d.ky=0; }
@@ -1155,7 +1236,7 @@ function loop(now){ if(!running)return; var dt=Math.min(0.05,(now-last)/1000)||0
 function bindHold(id,key){ var el=document.getElementById(id); if(!el)return;
   el.addEventListener('touchstart',function(e){keys[key]=true;e.preventDefault();},{passive:false});
   el.addEventListener('touchend',function(e){keys[key]=false;e.preventDefault();},{passive:false}); }
-bindHold('m-jump','MJump'); bindHold('m-shift','ShiftLeft');
+bindHold('m-jump','MJump'); bindHold('m-shift','ShiftLeft'); bindHold('m-sprint','MSprint');
 var joyId=null;
 var joyEl=document.getElementById('joystick'), joyKnob=document.getElementById('joy-knob');
 var JOY_R=52;
